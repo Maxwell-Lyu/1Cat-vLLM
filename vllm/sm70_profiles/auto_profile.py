@@ -702,7 +702,9 @@ def resolve_sm70_auto_profile(
                 _apply_kc("sm70_draft_hot_vocab", 65536, 0)
 
         if tp == 4 and hw.interconnect == "nvlink" and is_sharded_hc_shape:
-            if hw.tp4_nvlink_hc_qualified is False:
+            if kc is not None and not getattr(kc, "hc_ll_shard", True):
+                _apply_kc("hc_weight_storage", "replicated", None)
+            elif hw.tp4_nvlink_hc_qualified is False:
                 _apply_kc("hc_weight_storage", "replicated", None)
                 if "kernel_config.hc_weight_storage" in report.applied_defaults:
                     report.degradations.append(
