@@ -57,7 +57,9 @@ OnecatCommTransport onecat_comm_transport(OnecatComm comm);
 // - PCIE_HOST_MAPPED: pipelined D2H -> multi-threaded host AVX2/F16C L3 reduce -> full-duplex H2D
 //   (0 B GPU VRAM staging, 1x D2H + 1x H2D traffic, SMs 100% free).
 // - PCIE_DIRECT_P2P: pipelined cudaMemcpyPeerAsync RS+AG on the copy engines (0 B extra VRAM).
-// Enabled by default on PCIe local groups; smaller and graph-captured all-reduces keep the GPU
+// Direct PCIe TP4 also uses peer copies for AllGather and out-of-place AllToAll with at least
+// 1 MiB per slice. In-place AllGather is supported at the local rank's receive offset.
+// Enabled by default on PCIe local groups; smaller and graph-captured operations keep the GPU
 // kernels. Every rank of the group toggles it at the same point of its call sequence.
 // Requires a non-default stream and at most 4 distinct issuing streams per rank and group; every
 // rank calls it from its own thread. ONECAT_ERR_UNSUPPORTED on NVLink, NCCL, or single-GPU comms.

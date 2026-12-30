@@ -734,6 +734,57 @@ OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream) {
   return ONECAT_OK;
 }
 
+OnecatStatus p2p_copy_slices(OnecatComm comm, const void* send_buf, void* recv_buf,
+                             size_t slice_bytes, OnecatStream stream, SliceOp op) {
+  auto& g = *comm->p2p_group;
+  const int32_t W = g.world_size;
+  const int32_t self = comm->rank;
+  const cudaStream_t cu_stream = detail::unwrap_stream(stream);
+  const bool all_to_all = op == SliceOp::AllToAll;
+  const bool direct = comm->transport == ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P;
+
+  // Do not leave peers parked at the next rendezvous on a CUDA enqueue error.
+  auto enqueue = [&]() -> OnecatStatus {
+    uint64_t gen = 0;
+    if (!g.gather_barrier.arrive_and_wait(W, &gen)) return ONECAT_ERR_COMM;
+    const int slot = static_cast<int>(gen & 1u);
+    // In-place AllToAll needs staging. A single rank can require it, so
+    // publish that decision alongside the pointers before any peer copies.
+    g.gather_send_ptrs[self] = direct && all_to_all && send_buf == recv_buf ? nullptr : send_buf;
+    ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_ready_ev[slot][self], cu_stream));
+    if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
+    if (direct && all_to_all) {
+      for (int p = 0; p < W; ++p)
+        if (!g.gather_send_ptrs[p]) return ONECAT_ERR_UNSUPPORTED;
+    }
+
+    const size_t offset = all_to_all ? static_cast<size_t>(self) * slice_bytes : 0;
+    for (int p = 0; p < W; ++p) {
+      const auto* src = static_cast<const uint8_t*>(g.gather_send_ptrs[p]) + offset;
+      auto* dst = static_cast<uint8_t*>(recv_buf) + static_cast<size_t>(p) * slice_bytes;
+      if (p == self) {
+        if (dst != src) {
+          ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst, src, slice_bytes, cudaMemcpyDeviceToDevice, cu_stream));
+        }
+      } else {
+        ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[slot][p], 0));
+        ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst, comm->device_id, src, g.device_ids[p],
+                                              slice_bytes, cu_stream));
+      }
+    }
+    // Order reuse of each send buffer after the last remote reader.
+    ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_done_ev[slot][self], cu_stream));
+    if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
+    for (int p = 0; p < W; ++p) {
+      if (p != self) ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_done_ev[slot][p], 0));
+    }
+    return ONECAT_OK;
+  };
+  const auto st = enqueue();
+  if (st != ONECAT_OK && st != ONECAT_ERR_UNSUPPORTED) g.gather_barrier.abort();
+  return st;
+}
+
 OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t slice_count,
                             OnecatDtype dtype, OnecatStream stream) {
@@ -750,6 +801,13 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+  bool peer_copy = false;
+  const auto route = p2p_slice_copy_route(comm, slice_bytes, stream, &peer_copy);
+  if (route != ONECAT_OK) return route;
+  if (peer_copy) {
+    const auto st = p2p_copy_slices(comm, send_buf, recv_buf, slice_bytes, stream, SliceOp::AllToAll);
+    if (st != ONECAT_ERR_UNSUPPORTED) return st;
+  }
   if (g.has_device_comm()) {
     int32_t stream_sms = 0;
     const OnecatStatus sms_st = query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
@@ -771,47 +829,7 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }
-
-  // Non-P2P host-coordinated fallback.
-  uint64_t ggen = 0;
-  if (!g.gather_barrier.arrive_and_wait(W, &ggen)) return ONECAT_ERR_COMM;
-  const int ev_slot = static_cast<int>(ggen & 1u);
-  g.gather_send_ptrs[self] = send_buf;
-  ONECAT_CUDA_CHECK(
-      cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
-  for (int32_t p = 0; p < W; ++p) {
-    uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
-    if (p == self) {
-      const uint8_t* src_slice =
-          static_cast<const uint8_t*>(send_buf) +
-          static_cast<size_t>(self) * slice_bytes;
-      if (dst_slice != src_slice) {
-        ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_slice, src_slice, slice_bytes,
-                                          cudaMemcpyDeviceToDevice, cu_stream));
-      }
-    } else {
-      const uint8_t* peer_src =
-          static_cast<const uint8_t*>(g.gather_send_ptrs[p]) +
-          static_cast<size_t>(self) * slice_bytes;
-      ONECAT_CUDA_CHECK(
-          cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[ev_slot][p], 0));
-      ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst_slice, comm->device_id,
-                                            peer_src, g.device_ids[p],
-                                            slice_bytes, cu_stream));
-    }
-  }
-  ONECAT_CUDA_CHECK(
-      cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  for (int32_t p = 0; p < W; ++p) {
-    if (p != self) {
-      ONECAT_CUDA_CHECK(
-          cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
-    }
-  }
-  return ONECAT_OK;
+  return p2p_copy_slices(comm, send_buf, recv_buf, slice_bytes, stream, SliceOp::AllToAll);
 }
 
 bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,

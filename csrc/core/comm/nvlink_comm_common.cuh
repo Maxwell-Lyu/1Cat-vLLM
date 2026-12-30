@@ -21,6 +21,13 @@
 
 namespace onecat::comm {
 
+enum class SliceOp { AllGather, AllToAll };
+
+// The ordinary host fallback and large direct PCIe TP4 transfers share the same
+// receiver-side copies. ONECAT_ERR_UNSUPPORTED requests the device kernel.
+OnecatStatus p2p_copy_slices(OnecatComm comm, const void* send_buf, void* recv_buf,
+                             size_t slice_bytes, OnecatStream stream, SliceOp op);
+
 // SM count visible to `cu_stream` on `device_id` (a Green Context partition's share, else the
 // device total). Fails when the device cannot be queried.
 OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
@@ -497,6 +504,20 @@ struct P2PGroup {
     }
   }
 };
+
+// Match the AllReduce size gate, per-rank switch and capture policy. Only
+// verified direct TP4 groups can use peer DMA for the standalone exchanges.
+inline OnecatStatus p2p_slice_copy_route(OnecatComm comm, size_t bytes,
+                                         OnecatStream stream, bool* take) {
+  *take = false;
+  if (comm->transport != ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P ||
+      comm->world_size != 4 || !detail::unwrap_stream(stream)) {
+    return ONECAT_OK;
+  }
+  const auto st = p2p_copy_path_route(comm, bytes, stream, take);
+  if (st != ONECAT_OK) comm->p2p_group->gather_barrier.abort();
+  return st;
+}
 
 // ---- SM70 PTX system-scope atomic/cache-bypass helpers (zero lmem) ----
 
